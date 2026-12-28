@@ -26,25 +26,35 @@ import (
 )
 
 const (
+	// httpClientTimeout bounds each request, including redirects and body reads.
 	httpClientTimeout = 5 * time.Second
-	maxHTMLBytes      = 1 << 20
-	maxIconBytes      = 2 << 20
-	maxIconDimension  = 4096
-	maxIconPixels     = 16 << 20
-	defaultUserAgent  = "go.lucor.dev/favicon"
+	// maxHTMLBytes caps the page body read for discovery at 1 MiB.
+	maxHTMLBytes = 1 << 20
+	// maxIconBytes caps the encoded icon data at 2 MiB.
+	maxIconBytes = 2 << 20
+	// maxIconDimension limits each side of a raster image in pixels.
+	maxIconDimension = 4096
+	// maxIconPixels limits the total number of pixels in a raster image.
+	maxIconPixels = 16 << 20
+	// defaultUserAgent identifies requests when Options.UserAgent is empty.
+	defaultUserAgent = "go.lucor.dev/favicon"
 )
 
 var discardLogger = slog.New(slog.DiscardHandler)
 
+// requestClient reuses the standard transport and enforces HTTPS redirects.
+var requestClient = &http.Client{
+	Timeout:       httpClientTimeout,
+	CheckRedirect: checkRedirect,
+}
+
 // Options configures HTTP requests made while discovering or downloading an icon.
 type Options struct {
-	// Client is the HTTP client to use. A nil client uses a five-second timeout.
-	Client *http.Client
 	// UserAgent overrides the neutral default User-Agent.
 	UserAgent string
-	// ETag and LastModified validate the resource passed to DownloadURL.
-	// Download discovers an icon and does not use these validators.
-	ETag         string
+	// ETag is the cached validator for the If-None-Match header in DownloadURL.
+	ETag string
+	// LastModified is the cached validator for the If-Modified-Since header in DownloadURL.
 	LastModified string
 	// Logger is used for diagnostic logging. If nil, logging is disabled.
 	Logger *slog.Logger
@@ -70,11 +80,15 @@ func (o Options) logger() *slog.Logger {
 
 // DownloadResult describes a downloaded icon and its HTTP cache validators.
 type DownloadResult struct {
-	Icon         Icon
-	URL          string
-	ETag         string
+	// Icon holds the downloaded image and is empty when NotModified is true.
+	Icon Icon
+	// URL is the final icon URL after redirects.
+	URL string
+	// ETag is the response validator or the supplied ETag if omitted on a 304.
+	ETag string
+	// LastModified is the response validator or the supplied LastModified if omitted on a 304.
 	LastModified string
-	// NotModified indicates successful validation; Icon is empty in this case.
+	// NotModified reports whether DownloadURL received a 304 response.
 	NotModified bool
 }
 
@@ -93,6 +107,16 @@ type Icon struct {
 
 // Download discovers and downloads the best icon linked from a page.
 func Download(ctx context.Context, u *url.URL, opts Options) (DownloadResult, error) {
+	return download(ctx, requestClient, u, opts)
+}
+
+// DownloadURL downloads and decodes an icon from a direct URL.
+func DownloadURL(ctx context.Context, rawURL string, opts Options) (DownloadResult, error) {
+	return downloadURL(ctx, requestClient, rawURL, opts)
+}
+
+// download discovers an icon and uses the same client for every attempt.
+func download(ctx context.Context, client *http.Client, u *url.URL, opts Options) (DownloadResult, error) {
 	if u == nil {
 		return DownloadResult{}, fmt.Errorf("favicon URL is nil")
 	}
@@ -103,12 +127,12 @@ func Download(ctx context.Context, u *url.URL, opts Options) (DownloadResult, er
 	if err := validateURL(&pageURL); err != nil {
 		return DownloadResult{}, fmt.Errorf("invalid page URL: %w", err)
 	}
-	client := requestClient(opts.Client)
 	logger := opts.logger()
 	pageOrigin := pageURL
 	pageOrigin.Path, pageOrigin.RawPath, pageOrigin.RawQuery, pageOrigin.Fragment = "", "", "", ""
 	tried := make(map[string]bool)
 	var failures []error
+	// try downloads a candidate once and records failures for later reporting.
 	try := func(raw, source string) (DownloadResult, bool) {
 		parsed, parseErr := url.Parse(raw)
 		if parseErr == nil {
@@ -156,38 +180,15 @@ func Download(ctx context.Context, u *url.URL, opts Options) (DownloadResult, er
 
 func mustParseURL(raw string) *url.URL { u, _ := url.Parse(raw); return u }
 
-// DownloadURL downloads and decodes an icon from a direct URL.
-func DownloadURL(ctx context.Context, rawURL string, opts Options) (DownloadResult, error) {
-	client := requestClient(opts.Client)
-	if opts.Logger == nil {
-		opts.Logger = discardLogger
+// checkRedirect requires HTTPS and preserves net/http's redirect limit.
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	if err := validateURL(req.URL); err != nil {
+		return fmt.Errorf("invalid redirect URL: %w", err)
 	}
-	return downloadURL(ctx, client, rawURL, opts)
-}
-
-// requestClient copies the client and validates every redirect destination.
-func requestClient(client *http.Client) *http.Client {
-	if client == nil {
-		return &http.Client{Timeout: httpClientTimeout}
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
 	}
-	copy := *client
-	previous := client.CheckRedirect
-	copy.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if err := validateURL(req.URL); err != nil {
-			return fmt.Errorf("invalid redirect URL: %w", err)
-		}
-		if previous != nil {
-			if err := previous(req, via); err != nil {
-				return err
-			}
-			return validateURL(req.URL)
-		}
-		if len(via) >= 10 {
-			return http.ErrUseLastResponse
-		}
-		return nil
-	}
-	return &copy
+	return nil
 }
 
 // validateURL accepts only well-formed HTTPS URLs with a host.

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"image"
 	"image/gif"
 	"image/jpeg"
@@ -13,9 +14,23 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
+
+// newTLSServer pairs a local TLS server with a copy of the production client
+// that uses the server's trusted transport.
+func newTLSServer(t *testing.T, handler http.Handler) (*httptest.Server, *http.Client) {
+	t.Helper()
+	server := httptest.NewTLSServer(handler)
+	t.Cleanup(server.Close)
+
+	client := *requestClient
+	client.Transport = server.Client().Transport
+	return server, &client
+}
 
 func pngData(t *testing.T, size int) []byte {
 	t.Helper()
@@ -26,9 +41,10 @@ func pngData(t *testing.T, size int) []byte {
 	return buf.Bytes()
 }
 
+// TestDownloadDiscoversRelativeIconAndRedirectURL checks relative resolution across page and icon redirects.
 func TestDownloadDiscoversRelativeIconAndRedirectURL(t *testing.T) {
 	icon := pngData(t, 16)
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server, client := newTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/start":
 			http.Redirect(w, r, "/dir/page", http.StatusFound)
@@ -46,9 +62,9 @@ func TestDownloadDiscoversRelativeIconAndRedirectURL(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	}))
-	defer server.Close()
+
 	u, _ := url.Parse(server.URL + "/start")
-	result, err := Download(context.Background(), u, Options{Client: server.Client(), ETag: `"page"`})
+	result, err := download(context.Background(), client, u, Options{ETag: `"page"`})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,6 +73,7 @@ func TestDownloadDiscoversRelativeIconAndRedirectURL(t *testing.T) {
 	}
 }
 
+// TestDownloadFallbackAndSelection checks fallback URLs and candidate ranking.
 func TestDownloadFallbackAndSelection(t *testing.T) {
 	icon := pngData(t, 3)
 	for _, tc := range []struct{ name, html, want string }{
@@ -65,8 +82,9 @@ func TestDownloadFallbackAndSelection(t *testing.T) {
 		{"png before larger other", `<head><link rel="icon" href="large.ico" sizes="512x512"><link rel="icon" href="small.png" type="image/png" sizes="16x16"></head>`, "/small.png"},
 		{"largest png", `<head><link rel="icon" href="small.png" sizes="16x16"><link rel="icon" href="large.png" sizes="64x64"></head>`, "/large.png"},
 	} {
+		// Each case serves its page and only the expected icon.
 		t.Run(tc.name, func(t *testing.T) {
-			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			server, client := newTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/" {
 					_, _ = w.Write([]byte(tc.html))
 					return
@@ -77,9 +95,9 @@ func TestDownloadFallbackAndSelection(t *testing.T) {
 				}
 				http.NotFound(w, r)
 			}))
-			defer server.Close()
+
 			u, _ := url.Parse(server.URL)
-			result, err := Download(context.Background(), u, Options{Client: server.Client()})
+			result, err := download(context.Background(), client, u, Options{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -90,20 +108,21 @@ func TestDownloadFallbackAndSelection(t *testing.T) {
 	}
 }
 
+// TestDownloadDiagnosticLogging checks that discovery emits diagnostic events.
 func TestDownloadDiagnosticLogging(t *testing.T) {
 	icon := pngData(t, 2)
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server, client := newTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" {
 			_, _ = w.Write([]byte(`<head><link rel="icon" href="/icon.png"></head>`))
 			return
 		}
 		_, _ = w.Write(icon)
 	}))
-	defer server.Close()
+
 	u, _ := url.Parse(server.URL)
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	if _, err := Download(context.Background(), u, Options{Client: server.Client()}.WithLogger(logger)); err != nil {
+	if _, err := download(context.Background(), client, u, Options{}.WithLogger(logger)); err != nil {
 		t.Fatal(err)
 	}
 	for _, event := range []string{"discovering favicon from HTML", "HTTP request", "favicon selected"} {
@@ -113,22 +132,23 @@ func TestDownloadDiagnosticLogging(t *testing.T) {
 	}
 }
 
+// TestUserAgent checks the default and custom User-Agent headers.
 func TestUserAgent(t *testing.T) {
 	for _, tc := range []struct{ input, want string }{{"custom-agent", "custom-agent"}, {"", defaultUserAgent}} {
-		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		server, client := newTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if got := r.UserAgent(); got != tc.want {
 				t.Errorf("User-Agent = %q, want %q", got, tc.want)
 			}
 			_, _ = w.Write(pngData(t, 1))
 		}))
-		_, err := DownloadURL(context.Background(), server.URL, Options{Client: server.Client(), UserAgent: tc.input})
-		server.Close()
+		_, err := downloadURL(context.Background(), client, server.URL, Options{UserAgent: tc.input})
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
 }
 
+// TestConditionalRequests checks conditional headers and cache validation results.
 func TestConditionalRequests(t *testing.T) {
 	const modified = "Tue, 06 Oct 2026 12:00:00 GMT"
 	for _, tc := range []struct {
@@ -145,8 +165,9 @@ func TestConditionalRequests(t *testing.T) {
 		{name: "unsolicited 304", status: http.StatusNotModified, wantErr: true},
 		{name: "unexpected", status: http.StatusForbidden, etag: `"v1"`, wantErr: true},
 	} {
+		// Each case serves a response for the given cache validators.
 		t.Run(tc.name, func(t *testing.T) {
-			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			server, client := newTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Header.Get("If-None-Match") != tc.etag || r.Header.Get("If-Modified-Since") != tc.lastModified {
 					t.Errorf("validators = %v", r.Header)
 				}
@@ -157,8 +178,8 @@ func TestConditionalRequests(t *testing.T) {
 					_, _ = w.Write(pngData(t, 1))
 				}
 			}))
-			defer server.Close()
-			result, err := DownloadURL(context.Background(), server.URL, Options{Client: server.Client(), ETag: tc.etag, LastModified: tc.lastModified})
+
+			result, err := downloadURL(context.Background(), client, server.URL, Options{ETag: tc.etag, LastModified: tc.lastModified})
 			if tc.wantErr {
 				if err == nil {
 					t.Fatal("expected error")
@@ -244,38 +265,122 @@ func TestDecodeSVGValidation(t *testing.T) {
 	}
 }
 
+// TestRejectURLAndRedirectSchemes checks that requests and redirects require HTTPS.
 func TestRejectURLAndRedirectSchemes(t *testing.T) {
+	page := &url.URL{
+		Scheme: "http",
+		Host:   "example.test",
+	}
+	if _, err := Download(t.Context(), page, Options{}); err == nil || !strings.Contains(err.Error(), "URL must use HTTPS") {
+		t.Fatalf("Download: got %v, want initial HTTP URL rejection", err)
+	}
 	for _, raw := range []string{"ftp://example.com/icon", "http://example.com/icon", "http:///missing", "://broken"} {
 		if _, err := DownloadURL(context.Background(), raw, Options{}); err == nil {
 			t.Errorf("DownloadURL(%q) succeeded", raw)
 		}
 	}
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server, client := newTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Location", "file:///tmp/x")
 		w.WriteHeader(http.StatusFound)
 	}))
-	defer server.Close()
-	if _, err := DownloadURL(context.Background(), server.URL, Options{Client: server.Client()}); err == nil {
-		t.Fatal("unsafe redirect accepted")
+
+	if _, err := downloadURL(context.Background(), client, server.URL, Options{}); err == nil || !strings.Contains(err.Error(), "invalid redirect URL") {
+		t.Fatalf("unsafe redirect: got %v, want redirect rejection", err)
 	}
 }
 
+// TestRedirectChains checks each download stage after an allowed HTTPS hop.
+func TestRedirectChains(t *testing.T) {
+	icon := pngData(t, 1)
+	// insecure catches downgrades even when discovery later tries a fallback.
+	insecure := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("received plaintext request")
+		_, _ = w.Write(icon)
+	}))
+	defer insecure.Close()
+	// serve directs page and icon requests through the same redirect chain.
+	serve := func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/page":
+			_, _ = w.Write([]byte(`<head><link rel="icon" href="/start"></head>`))
+		case "/start":
+			http.Redirect(w, r, "/next", http.StatusFound)
+		case "/next":
+			http.Redirect(w, r, insecure.URL, http.StatusFound)
+		case "/valid":
+			http.Redirect(w, r, "/icon", http.StatusFound)
+		case "/icon":
+			_, _ = w.Write(icon)
+		default:
+			http.NotFound(w, r)
+		}
+	}
+	server, client := newTLSServer(t, http.HandlerFunc(serve))
+
+	for _, path := range []string{"/start", "/page"} {
+		page, err := url.Parse(server.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := download(t.Context(), client, page, Options{}); err == nil || !strings.Contains(err.Error(), "invalid redirect URL") {
+			t.Errorf("Download(%s): got %v, want redirect rejection", path, err)
+		}
+	}
+	if _, err := downloadURL(t.Context(), client, server.URL+"/start", Options{}); err == nil || !strings.Contains(err.Error(), "invalid redirect URL") {
+		t.Errorf("DownloadURL: got %v, want redirect rejection", err)
+	}
+	result, err := downloadURL(t.Context(), client, server.URL+"/valid", Options{})
+	if err != nil || result.URL != server.URL+"/icon" || result.Icon.Format != "png" {
+		t.Errorf("HTTPS redirect: URL=%q format=%q err=%v", result.URL, result.Icon.Format, err)
+	}
+}
+
+// TestRedirectLimit checks how many HTTPS redirects a download can follow.
+func TestRedirectLimit(t *testing.T) {
+	if requestClient.Timeout != 5*time.Second {
+		t.Fatal("default timeout changed")
+	}
+	icon := pngData(t, 1)
+	// countDown sends one redirect per remaining step before serving the icon.
+	countDown := func(w http.ResponseWriter, r *http.Request) {
+		remaining, err := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/"))
+		if err != nil || remaining < 0 {
+			http.NotFound(w, r)
+			return
+		}
+		if remaining == 0 {
+			_, _ = w.Write(icon)
+			return
+		}
+		http.Redirect(w, r, "/"+strconv.Itoa(remaining-1), http.StatusFound)
+	}
+	server, client := newTLSServer(t, http.HandlerFunc(countDown))
+	result, err := downloadURL(t.Context(), client, server.URL+"/9", Options{})
+	if err != nil || result.URL != server.URL+"/0" || result.Icon.Format != "png" {
+		t.Fatalf("ninth redirect: URL=%q format=%q err=%v", result.URL, result.Icon.Format, err)
+	}
+	if _, err := downloadURL(t.Context(), client, server.URL+"/10", Options{}); err == nil || !strings.Contains(err.Error(), "stopped after 10 redirects") {
+		t.Fatalf("tenth redirect: got %v, want redirect limit error", err)
+	}
+}
+
+// TestLimitsAndCancellation checks size limits and request cancellation.
 func TestLimitsAndCancellation(t *testing.T) {
-	oversized := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	oversized, iconClient := newTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(bytes.Repeat([]byte("x"), maxIconBytes+1))
 	}))
-	defer oversized.Close()
-	if _, err := DownloadURL(context.Background(), oversized.URL, Options{Client: oversized.Client()}); err == nil {
-		t.Fatal("oversized response accepted")
+
+	if _, err := downloadURL(context.Background(), iconClient, oversized.URL, Options{}); err == nil || !strings.Contains(err.Error(), "response exceeds") {
+		t.Fatalf("oversized icon: got %v, want size limit error", err)
 	}
 
-	htmlServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	htmlServer, pageClient := newTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(append([]byte(`<head></head>`), bytes.Repeat([]byte("x"), maxHTMLBytes)...))
 	}))
-	defer htmlServer.Close()
+
 	u, _ := url.Parse(htmlServer.URL)
-	if _, err := Download(context.Background(), u, Options{Client: htmlServer.Client()}); err == nil {
-		t.Fatal("oversized HTML accepted")
+	if _, err := download(context.Background(), pageClient, u, Options{}); err == nil || !strings.Contains(err.Error(), "homepage HTML exceeds") {
+		t.Fatalf("oversized HTML: got %v, want size limit error", err)
 	}
 
 	if _, err := Decode(pngData(t, maxIconDimension+1)); err == nil {
@@ -283,25 +388,21 @@ func TestLimitsAndCancellation(t *testing.T) {
 	}
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := DownloadURL(cancelled, oversized.URL, Options{Client: oversized.Client()}); err == nil {
-		t.Fatal("cancelled request succeeded")
+	if _, err := downloadURL(cancelled, iconClient, oversized.URL, Options{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled request: got %v, want context cancellation", err)
 	}
 }
 
-func TestDownloadDoesNotMutateInputURLOrClient(t *testing.T) {
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(pngData(t, 1)) }))
-	defer server.Close()
+// TestDownloadDoesNotMutateInputURL checks that HTTPS defaulting leaves the original URL intact.
+func TestDownloadDoesNotMutateInputURL(t *testing.T) {
+	server, client := newTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(pngData(t, 1)) }))
+
 	u, _ := url.Parse(strings.TrimPrefix(server.URL, "https:"))
 	before := *u
-	client := server.Client()
-	checkRedirect := client.CheckRedirect
-	if _, err := Download(context.Background(), u, Options{Client: client}); err != nil {
+	if _, err := download(context.Background(), client, u, Options{}); err != nil {
 		t.Fatalf("scheme-less URL should default to HTTPS: %v", err)
 	}
 	if *u != before {
 		t.Fatalf("URL mutated: got %+v want %+v", *u, before)
-	}
-	if client.CheckRedirect != nil && checkRedirect == nil {
-		t.Fatal("client mutated")
 	}
 }
