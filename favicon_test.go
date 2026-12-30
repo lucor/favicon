@@ -237,6 +237,44 @@ func TestDecodeFormats(t *testing.T) {
 	}
 }
 
+// TestDecodeWideBitmapICOKeepsTransparency exercises the registered ICO decoder
+// when the directory encodes a width of 256 as zero.
+func TestDecodeWideBitmapICOKeepsTransparency(t *testing.T) {
+	const width, height = 256, 2
+	const directorySize, bitmapHeaderSize = 22, 40
+	const pixelStride, maskStride = width * 4, width / 8
+	data := make([]byte, directorySize+bitmapHeaderSize+(pixelStride+maskStride)*height)
+	order := binary.LittleEndian
+	order.PutUint16(data[2:4], 1) // ICO image type.
+	order.PutUint16(data[4:6], 1) // One directory entry.
+	data[7] = height
+	order.PutUint16(data[10:12], 1)
+	order.PutUint16(data[12:14], 32)
+	order.PutUint32(data[14:18], uint32(len(data)-directorySize))
+	order.PutUint32(data[18:22], directorySize)
+
+	bitmap := data[directorySize:]
+	order.PutUint32(bitmap[0:4], bitmapHeaderSize)
+	order.PutUint32(bitmap[4:8], width)
+	order.PutUint32(bitmap[8:12], height*2) // The stored height includes the AND mask.
+	order.PutUint16(bitmap[12:14], 1)
+	order.PutUint16(bitmap[14:16], 32)
+	bitmap[bitmapHeaderSize+pixelStride*height-1] = 0xff // Top-right pixel in the bottom-up bitmap.
+
+	icon, err := Decode(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if icon.Format != "ico" || icon.Size != image.Pt(width, height) {
+		t.Fatalf("got %s image of size %v, want ico of size %dx%d", icon.Format, icon.Size, width, height)
+	}
+	_, _, _, topAlpha := icon.Raster.At(width-1, 0).RGBA()
+	_, _, _, bottomAlpha := icon.Raster.At(width-1, height-1).RGBA()
+	if topAlpha != 0xffff || bottomAlpha != 0 {
+		t.Fatalf("got top and bottom alpha %#x and %#x, want %#x and 0", topAlpha, bottomAlpha, 0xffff)
+	}
+}
+
 func TestDecodeSVGValidation(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
